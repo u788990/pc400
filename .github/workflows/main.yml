@@ -1,4 +1,4 @@
-name: RDP-NGROK-VERIFIED
+name: 正式速度v1.0版
 
 on:
   workflow_dispatch:
@@ -7,48 +7,61 @@ jobs:
   secure-rdp:
     runs-on: windows-latest
     timeout-minutes: 360
+
     steps:
-      - name: Configure Core RDP Settings
+      - name: Configure RDP Settings
         run: |
+          Write-Host "========== 配置远程桌面 =========="
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
-          netsh advfirewall firewall add rule name="Allow RDP" dir=in action=allow protocol=TCP localport=3389
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "MinEncryptionLevel" -Value 2 -Force
+          New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Force | Out-Null
+          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Name "DisablePasswordSaving" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Name "fPromptForPassword" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Name "fDisableClip" -Value 0 -Force
+          Write-Host "✅ 注册表配置完成"
 
-      - name: Create RDP User and Prepare Password
+      - name: Start RDP Service
         run: |
-          $password = "P@ssw0rd$(Get-Random -Minimum 1000 -Maximum 9999)"
-          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-          New-LocalUser -Name "RDP" -Password $securePass
-          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
-          echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
-          echo "✅ RDP User created."
+          Write-Host "========== 启动 RDP 服务 =========="
+          netsh advfirewall firewall add rule name="Allow RDP" dir=in action=allow protocol=TCP localport=3389
+          Set-Service -Name "TermService" -StartupType Automatic
+          Start-Service -Name "TermService"
+          Start-Sleep -Seconds 5
+          $ts = Get-Service -Name "TermService"
+          if ($ts.Status -ne "Running") { throw "TermService 启动失败" }
+          Write-Host "✅ RDP 服务已启动"
 
-      - name: Display Credentials and Run ngrok Tunnel
+      - name: Create RDP User
+        run: |
+          Write-Host "========== 创建用户 =========="
+          $rand = Get-Random -Minimum 10000 -Maximum 99999
+          $password = "P@ssWord${rand}!"
+          net user RDP $password /add /y
+          net localgroup Administrators RDP /add
+          net localgroup "Remote Desktop Users" RDP /add
+          Set-LocalUser -Name "RDP" -PasswordNeverExpires $true
+          echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
+          Write-Host "✅ 用户: RDP"
+          Write-Host "✅ 密码: $password"
+
+      - name: Start ngrok
         env:
           NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
         run: |
-          # 下载并解压 ngrok
+          Write-Host "========== 启动 ngrok =========="
+          if (-not $env:NGROK_AUTH_TOKEN) { throw "NGROK_AUTH_TOKEN 未设置" }
           Invoke-WebRequest -Uri "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip" -OutFile "ngrok.zip"
-          Expand-Archive ngrok.zip
-          
-          # 动态寻找 ngrok.exe
-          $ngrok_executable = (Get-ChildItem -Recurse -Filter ngrok.exe | Select-Object -First 1).FullName
-          if (-not $ngrok_executable) {
-              throw "FATAL: Could not find ngrok.exe."
-          }
-
-          # 使用您的 Auth Token 进行认证
-          & $ngrok_executable config add-authtoken $env:NGROK_AUTH_TOKEN
-
-          # --- 所有信息集中在这里输出！---
-          echo "================================================================"
-          echo "✅ RDP Credentials (All in one place):"
-          echo ""
-          echo "   Username: RDP"
-          echo "   Password: $env:RDP_PASSWORD"
-          echo ""
-          echo "   (ngrok tunnel address will appear below shortly...)"
-          echo "================================================================"
-          
-          # 在前台运行 ngrok 隧道，地址会直接打印在下面
-          & $ngrok_executable tcp 3389
+          Expand-Archive ngrok.zip -DestinationPath ngrok_folder -Force
+          $ngrok = (Get-ChildItem -Path "ngrok_folder" -Recurse -Filter ngrok.exe | Select-Object -First 1).FullName
+          & $ngrok config add-authtoken $env:NGROK_AUTH_TOKEN
+          Write-Host "================================================================"
+          Write-Host "RDP 连接信息:"
+          Write-Host "  用户名: RDP"
+          Write-Host "  密码: $env:RDP_PASSWORD"
+          Write-Host "================================================================"
+          Write-Host "本地电脑如遇安全警告，管理员运行:"
+          Write-Host 'reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\CredSSP\Parameters" /v AllowEncryptionOracle /t REG_DWORD /d 2 /f'
+          Write-Host "================================================================"
+          & $ngrok tcp 127.0.0.1:3389 --log=stdout
