@@ -1,4 +1,4 @@
-name: 正式速度v1.0版
+name: 正式速度v1.1稳定版
 
 on:
   workflow_dispatch:
@@ -9,59 +9,686 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Configure RDP Settings
+      # ==================== 步骤1：设置取消处理机制 ====================
+      - name: Setup Cancellation Handler
         run: |
-          Write-Host "========== 配置远程桌面 =========="
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "MinEncryptionLevel" -Value 2 -Force
-          New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Force | Out-Null
-          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Name "DisablePasswordSaving" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Name "fPromptForPassword" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Name "fDisableClip" -Value 0 -Force
-          Write-Host "✅ 注册表配置完成"
+          Write-Host "========== 设置取消处理机制 =========="
+          
+          # 创建标记文件，用于检测工作流是否应该继续运行
+          $markerPath = "$env:TEMP\rdp_session_active.marker"
+          New-Item -Path $markerPath -ItemType File -Force | Out-Null
+          echo "MARKER_PATH=$markerPath" >> $env:GITHUB_ENV
+          
+          # 记录启动时间
+          $startTime = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+          echo "START_TIME=$startTime" >> $env:GITHUB_ENV
+          
+          Write-Host "✅ 标记文件已创建: $markerPath"
+          Write-Host "✅ 启动时间: $startTime"
 
+      # ==================== 步骤2：配置RDP注册表 ====================
+      - name: Configure RDP Registry
+        run: |
+          Write-Host "========== 配置远程桌面注册表 =========="
+          
+          try {
+            # 启用远程桌面
+            $tsPath = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
+            Set-ItemProperty -Path $tsPath -Name "fDenyTSConnections" -Value 0 -Force
+            Write-Host "  ✓ 已启用远程桌面连接"
+            
+            # 配置RDP-Tcp设置
+            $rdpTcpPath = 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+            Set-ItemProperty -Path $rdpTcpPath -Name "UserAuthentication" -Value 0 -Force
+            Set-ItemProperty -Path $rdpTcpPath -Name "SecurityLayer" -Value 0 -Force
+            Set-ItemProperty -Path $rdpTcpPath -Name "MinEncryptionLevel" -Value 2 -Force
+            Write-Host "  ✓ 已配置RDP安全设置"
+            
+            # 创建终端服务策略路径
+            $policyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+            if (-not (Test-Path $policyPath)) {
+              New-Item -Path $policyPath -Force | Out-Null
+              Write-Host "  ✓ 已创建策略路径"
+            }
+            
+            # 配置策略
+            Set-ItemProperty -Path $policyPath -Name "DisablePasswordSaving" -Value 0 -Force
+            Set-ItemProperty -Path $policyPath -Name "fPromptForPassword" -Value 0 -Force
+            Set-ItemProperty -Path $policyPath -Name "fDisableClip" -Value 0 -Force
+            Write-Host "  ✓ 已配置终端服务策略"
+            
+            Write-Host ""
+            Write-Host "✅ 注册表配置完成"
+            
+          } catch {
+            Write-Host "❌ 注册表配置失败: $_"
+            throw $_
+          }
+
+      # ==================== 步骤3：配置防火墙 ====================
+      - name: Configure Firewall
+        run: |
+          Write-Host "========== 配置防火墙规则 =========="
+          
+          try {
+            # 检查是否已存在规则
+            $existingRule = Get-NetFirewallRule -DisplayName "Allow RDP" -ErrorAction SilentlyContinue
+            
+            if ($existingRule) {
+              Write-Host "  ⚠️ 防火墙规则已存在，跳过创建"
+            } else {
+              # 创建入站规则
+              New-NetFirewallRule -DisplayName "Allow RDP" `
+                -Direction Inbound `
+                -Protocol TCP `
+                -LocalPort 3389 `
+                -Action Allow `
+                -Profile Any `
+                -ErrorAction Stop | Out-Null
+              Write-Host "  ✓ 已创建RDP入站规则"
+            }
+            
+            # 确保Windows远程管理规则也启用
+            Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
+            Write-Host "  ✓ 已启用远程桌面防火墙组"
+            
+            Write-Host ""
+            Write-Host "✅ 防火墙配置完成"
+            
+          } catch {
+            Write-Host "❌ 防火墙配置失败: $_"
+            throw $_
+          }
+
+      # ==================== 步骤4：启动RDP服务 ====================
       - name: Start RDP Service
         run: |
-          Write-Host "========== 启动 RDP 服务 =========="
-          netsh advfirewall firewall add rule name="Allow RDP" dir=in action=allow protocol=TCP localport=3389
-          Set-Service -Name "TermService" -StartupType Automatic
-          Start-Service -Name "TermService"
-          Start-Sleep -Seconds 5
-          $ts = Get-Service -Name "TermService"
-          if ($ts.Status -ne "Running") { throw "TermService 启动失败" }
-          Write-Host "✅ RDP 服务已启动"
+          Write-Host "========== 启动远程桌面服务 =========="
+          
+          try {
+            # 配置服务启动类型
+            Set-Service -Name "TermService" -StartupType Automatic
+            Write-Host "  ✓ TermService 设置为自动启动"
+            
+            # 启动服务
+            $service = Get-Service -Name "TermService"
+            if ($service.Status -ne "Running") {
+              Start-Service -Name "TermService" -ErrorAction Stop
+              Write-Host "  ✓ 正在启动 TermService..."
+            }
+            
+            # 等待服务完全启动（带重试机制）
+            $maxRetries = 15
+            $retryCount = 0
+            $serviceRunning = $false
+            
+            while (-not $serviceRunning -and $retryCount -lt $maxRetries) {
+              Start-Sleep -Seconds 2
+              $service = Get-Service -Name "TermService"
+              $retryCount++
+              
+              if ($service.Status -eq "Running") {
+                $serviceRunning = $true
+                Write-Host "  ✓ TermService 已启动 (尝试 $retryCount 次)"
+              } else {
+                Write-Host "  ⏳ 等待服务启动... (状态: $($service.Status), 尝试 $retryCount/$maxRetries)"
+              }
+            }
+            
+            if (-not $serviceRunning) {
+              throw "TermService 启动超时，最终状态: $($service.Status)"
+            }
+            
+            # 验证端口监听
+            Start-Sleep -Seconds 3
+            $tcpConnection = Get-NetTCPConnection -LocalPort 3389 -ErrorAction SilentlyContinue
+            if ($tcpConnection) {
+              Write-Host "  ✓ 端口 3389 正在监听"
+            } else {
+              Write-Host "  ⚠️ 警告: 端口 3389 可能未正确监听"
+            }
+            
+            Write-Host ""
+            Write-Host "✅ RDP 服务启动完成"
+            
+          } catch {
+            Write-Host "❌ RDP服务启动失败: $_"
+            
+            # 输出详细错误信息
+            $service = Get-Service -Name "TermService" -ErrorAction SilentlyContinue
+            if ($service) {
+              Write-Host "  服务状态: $($service.Status)"
+              Write-Host "  启动类型: $($service.StartType)"
+            }
+            
+            throw $_
+          }
 
+      # ==================== 步骤5：创建RDP用户 ====================
       - name: Create RDP User
         run: |
-          Write-Host "========== 创建用户 =========="
-          $rand = Get-Random -Minimum 10000 -Maximum 99999
-          $password = "P@ssWord${rand}!"
-          net user RDP $password /add /y
-          net localgroup Administrators RDP /add
-          net localgroup "Remote Desktop Users" RDP /add
-          Set-LocalUser -Name "RDP" -PasswordNeverExpires $true
-          echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
-          Write-Host "✅ 用户: RDP"
-          Write-Host "✅ 密码: $password"
+          Write-Host "========== 创建RDP用户 =========="
+          
+          try {
+            # 生成随机密码
+            $rand = Get-Random -Minimum 100000 -Maximum 999999
+            $password = "P@ssWord${rand}!"
+            
+            # 检查并删除已存在的用户
+            $existingUser = Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue
+            if ($existingUser) {
+              Write-Host "  ⚠️ 用户 RDP 已存在，正在删除..."
+              
+              # 先注销该用户的所有会话
+              $sessions = query user 2>$null | Where-Object { $_ -match "RDP" }
+              if ($sessions) {
+                Write-Host "  ⚠️ 发现活动会话，正在注销..."
+                foreach ($session in $sessions) {
+                  $sessionId = ($session -split '\s+' | Where-Object { $_ -match '^\d+$' })[0]
+                  if ($sessionId) {
+                    logoff $sessionId /server:localhost 2>$null
+                  }
+                }
+                Start-Sleep -Seconds 3
+              }
+              
+              Remove-LocalUser -Name "RDP" -ErrorAction Stop
+              Write-Host "  ✓ 旧用户已删除"
+              Start-Sleep -Seconds 2
+            }
+            
+            # 创建新用户
+            $securePassword = ConvertTo-SecureString $password -AsPlainText -Force
+            New-LocalUser -Name "RDP" -Password $securePassword -FullName "RDP User" -Description "Remote Desktop User" -ErrorAction Stop | Out-Null
+            Write-Host "  ✓ 用户 RDP 已创建"
+            
+            # 添加到管理员组
+            Add-LocalGroupMember -Group "Administrators" -Member "RDP" -ErrorAction SilentlyContinue
+            Write-Host "  ✓ 已添加到 Administrators 组"
+            
+            # 添加到远程桌面用户组
+            Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP" -ErrorAction SilentlyContinue
+            Write-Host "  ✓ 已添加到 Remote Desktop Users 组"
+            
+            # 设置密码永不过期
+            Set-LocalUser -Name "RDP" -PasswordNeverExpires $true
+            Write-Host "  ✓ 已设置密码永不过期"
+            
+            # 保存密码到环境变量
+            echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
+            
+            Write-Host ""
+            Write-Host "================================================================"
+            Write-Host "  用户名: RDP"
+            Write-Host "  密码:   $password"
+            Write-Host "================================================================"
+            Write-Host ""
+            Write-Host "✅ 用户创建完成"
+            
+          } catch {
+            Write-Host "❌ 用户创建失败: $_"
+            throw $_
+          }
+      # ==================== 步骤6：下载ngrok ====================
+      - name: Download ngrok
+        run: |
+          Write-Host "========== 下载 ngrok =========="
+          
+          try {
+            $ngrokUrl = "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip"
+            $ngrokZip = "$env:TEMP\ngrok.zip"
+            $ngrokDir = "$env:TEMP\ngrok_folder"
+            
+            # 清理旧文件
+            if (Test-Path $ngrokZip) {
+              Remove-Item $ngrokZip -Force
+            }
+            if (Test-Path $ngrokDir) {
+              Remove-Item $ngrokDir -Recurse -Force
+            }
+            
+            # 下载（带重试机制）
+            $maxRetries = 5
+            $retryCount = 0
+            $downloaded = $false
+            
+            while (-not $downloaded -and $retryCount -lt $maxRetries) {
+              $retryCount++
+              Write-Host "  下载尝试 $retryCount / $maxRetries ..."
+              
+              try {
+                $ProgressPreference = 'SilentlyContinue'  # 加速下载
+                Invoke-WebRequest -Uri $ngrokUrl -OutFile $ngrokZip -TimeoutSec 120 -ErrorAction Stop
+                
+                # 验证文件
+                if ((Test-Path $ngrokZip) -and (Get-Item $ngrokZip).Length -gt 1000000) {
+                  $downloaded = $true
+                  Write-Host "  ✓ 下载完成，文件大小: $([math]::Round((Get-Item $ngrokZip).Length / 1MB, 2)) MB"
+                } else {
+                  throw "下载的文件无效或太小"
+                }
+              } catch {
+                Write-Host "  ⚠️ 下载失败: $_"
+                if ($retryCount -lt $maxRetries) {
+                  Write-Host "  ⏳ 等待 5 秒后重试..."
+                  Start-Sleep -Seconds 5
+                }
+              }
+            }
+            
+            if (-not $downloaded) {
+              throw "ngrok 下载失败，已重试 $maxRetries 次"
+            }
+            
+            # 解压
+            Write-Host "  正在解压..."
+            Expand-Archive -Path $ngrokZip -DestinationPath $ngrokDir -Force
+            
+            # 查找ngrok.exe
+            $ngrokPath = Get-ChildItem -Path $ngrokDir -Recurse -Filter "ngrok.exe" | Select-Object -First 1 -ExpandProperty FullName
+            
+            if (-not $ngrokPath -or -not (Test-Path $ngrokPath)) {
+              throw "ngrok.exe 未找到"
+            }
+            
+            Write-Host "  ✓ ngrok 路径: $ngrokPath"
+            
+            # 保存路径到环境变量
+            echo "NGROK_PATH=$ngrokPath" >> $env:GITHUB_ENV
+            
+            Write-Host ""
+            Write-Host "✅ ngrok 下载完成"
+            
+          } catch {
+            Write-Host "❌ ngrok 下载失败: $_"
+            throw $_
+          }
 
-      - name: Start ngrok
+      # ==================== 步骤7：配置ngrok ====================
+      - name: Configure ngrok
         env:
           NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
         run: |
-          Write-Host "========== 启动 ngrok =========="
-          if (-not $env:NGROK_AUTH_TOKEN) { throw "NGROK_AUTH_TOKEN 未设置" }
-          Invoke-WebRequest -Uri "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip" -OutFile "ngrok.zip"
-          Expand-Archive ngrok.zip -DestinationPath ngrok_folder -Force
-          $ngrok = (Get-ChildItem -Path "ngrok_folder" -Recurse -Filter ngrok.exe | Select-Object -First 1).FullName
-          & $ngrok config add-authtoken $env:NGROK_AUTH_TOKEN
-          Write-Host "================================================================"
-          Write-Host "RDP 连接信息:"
+          Write-Host "========== 配置 ngrok =========="
+          
+          try {
+            # 检查Token
+            if (-not $env:NGROK_AUTH_TOKEN) {
+              Write-Host "❌ 错误: NGROK_AUTH_TOKEN 未设置"
+              Write-Host ""
+              Write-Host "请按以下步骤配置:"
+              Write-Host "  1. 访问 https://dashboard.ngrok.com/get-started/your-authtoken"
+              Write-Host "  2. 复制你的 authtoken"
+              Write-Host "  3. 在仓库 Settings -> Secrets and variables -> Actions"
+              Write-Host "  4. 添加 New repository secret"
+              Write-Host "  5. Name: NGROK_AUTH_TOKEN"
+              Write-Host "  6. Value: 你的authtoken"
+              throw "NGROK_AUTH_TOKEN 未配置"
+            }
+            
+            $ngrokPath = $env:NGROK_PATH
+            
+            # 配置authtoken
+            Write-Host "  正在配置 authtoken..."
+            $result = & $ngrokPath config add-authtoken $env:NGROK_AUTH_TOKEN 2>&1
+            Write-Host "  ✓ authtoken 已配置"
+            
+            # 验证配置
+            $configPath = "$env:USERPROFILE\AppData\Local\ngrok\ngrok.yml"
+            if (Test-Path $configPath) {
+              Write-Host "  ✓ 配置文件已创建: $configPath"
+            }
+            
+            Write-Host ""
+            Write-Host "✅ ngrok 配置完成"
+            
+          } catch {
+            Write-Host "❌ ngrok 配置失败: $_"
+            throw $_
+          }
+
+      # ==================== 步骤8：启动ngrok隧道 ====================
+      - name: Start ngrok Tunnel
+        run: |
+          Write-Host "========== 启动 ngrok 隧道 =========="
+          Write-Host ""
+          
+          # 显示连接信息
+          Write-Host "################################################################"
+          Write-Host "#                                                              #"
+          Write-Host "#                    RDP 连接信息                              #"
+          Write-Host "#                                                              #"
+          Write-Host "################################################################"
+          Write-Host ""
           Write-Host "  用户名: RDP"
-          Write-Host "  密码: $env:RDP_PASSWORD"
+          Write-Host "  密码:   $env:RDP_PASSWORD"
+          Write-Host ""
+          Write-Host "################################################################"
+          Write-Host ""
+          Write-Host "📋 如果本地电脑连接时遇到 CredSSP 安全警告，请以管理员身份运行:"
+          Write-Host ""
+          Write-Host '   reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\CredSSP\Parameters" /v AllowEncryptionOracle /t REG_DWORD /d 2 /f'
+          Write-Host ""
+          Write-Host "################################################################"
+          Write-Host ""
+          
+          $ngrokPath = $env:NGROK_PATH
+          $markerPath = $env:MARKER_PATH
+          
+          try {
+            # 启动ngrok进程（后台）
+            Write-Host "正在启动 ngrok 进程..."
+            $ngrokProcess = Start-Process -FilePath $ngrokPath `
+              -ArgumentList "tcp", "127.0.0.1:3389", "--log=stdout" `
+              -PassThru `
+              -NoNewWindow `
+              -RedirectStandardOutput "$env:TEMP\ngrok_stdout.log" `
+              -RedirectStandardError "$env:TEMP\ngrok_stderr.log"
+            
+            # 保存进程ID
+            $ngrokPID = $ngrokProcess.Id
+            echo "NGROK_PID=$ngrokPID" >> $env:GITHUB_ENV
+            Write-Host "✓ ngrok 进程已启动 (PID: $ngrokPID)"
+            
+            # 等待ngrok启动并获取隧道地址
+            Write-Host ""
+            Write-Host "⏳ 等待隧道建立..."
+            
+            $maxAttempts = 20
+            $attempt = 0
+            $tunnelUrl = $null
+            
+            while (-not $tunnelUrl -and $attempt -lt $maxAttempts) {
+              $attempt++
+              Start-Sleep -Seconds 2
+              
+              try {
+                $response = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/tunnels" -TimeoutSec 5 -ErrorAction Stop
+                if ($response.tunnels -and $response.tunnels.Count -gt 0) {
+                  $tunnelUrl = $response.tunnels[0].public_url
+                }
+              } catch {
+                # API还未就绪，继续等待
+                if ($attempt % 5 -eq 0) {
+                  Write-Host "  ⏳ 仍在等待... (尝试 $attempt/$maxAttempts)"
+                }
+              }
+            }
+            
+            if ($tunnelUrl) {
+              # 解析地址
+              $tunnelAddress = $tunnelUrl -replace "tcp://", ""
+              
+              Write-Host ""
+              Write-Host "################################################################"
+              Write-Host "#                                                              #"
+              Write-Host "#                 🎉 隧道建立成功！                            #"
+              Write-Host "#                                                              #"
+              Write-Host "################################################################"
+              Write-Host ""
+              Write-Host "  🔗 连接地址: $tunnelAddress"
+              Write-Host ""
+              Write-Host "  📝 连接步骤:"
+              Write-Host "     1. 打开 Windows 远程桌面连接 (Win+R 输入 mstsc)"
+              Write-Host "     2. 计算机: $tunnelAddress"
+              Write-Host "     3. 用户名: RDP"
+              Write-Host "     4. 密码:   $env:RDP_PASSWORD"
+              Write-Host ""
+              Write-Host "################################################################"
+              
+              # 保存隧道地址
+              echo "TUNNEL_URL=$tunnelAddress" >> $env:GITHUB_ENV
+              
+            } else {
+              Write-Host "⚠️ 无法自动获取隧道地址"
+              Write-Host "   请查看 ngrok 日志或访问 http://127.0.0.1:4040"
+            }
+            
+            Write-Host ""
+            Write-Host "================================================================"
+            Write-Host "  会话保持中... 每60秒输出一次心跳"
+            Write-Host "  要停止，请在 GitHub Actions 页面点击 Cancel workflow"
+            Write-Host "================================================================"
+            Write-Host ""          
+            # ==================== 心跳监控循环 ====================
+            $startTime = Get-Date
+            $lastHeartbeat = Get-Date
+            $heartbeatInterval = 60
+            $healthCheckInterval = 30
+            $lastHealthCheck = Get-Date
+            
+            while ($true) {
+              Start-Sleep -Seconds 5
+              
+              $now = Get-Date
+              $runtime = $now - $startTime
+              
+              # 检查marker文件（响应取消信号）
+              if (-not (Test-Path $markerPath)) {
+                Write-Host ""
+                Write-Host "[$($now.ToString('HH:mm:ss'))] 🛑 检测到取消信号，正在优雅退出..."
+                break
+              }
+              
+              # 检查ngrok进程是否存活
+              $process = Get-Process -Id $ngrokPID -ErrorAction SilentlyContinue
+              if (-not $process) {
+                Write-Host ""
+                Write-Host "[$($now.ToString('HH:mm:ss'))] ⚠️ ngrok 进程已终止，尝试重启..."
+                
+                # 重启ngrok
+                $ngrokProcess = Start-Process -FilePath $ngrokPath `
+                  -ArgumentList "tcp", "127.0.0.1:3389", "--log=stdout" `
+                  -PassThru `
+                  -NoNewWindow `
+                  -RedirectStandardOutput "$env:TEMP\ngrok_stdout.log" `
+                  -RedirectStandardError "$env:TEMP\ngrok_stderr.log"
+                
+                $ngrokPID = $ngrokProcess.Id
+                Write-Host "[$($now.ToString('HH:mm:ss'))] ✓ ngrok 已重启 (新PID: $ngrokPID)"
+                
+                # 等待新隧道建立
+                Start-Sleep -Seconds 10
+                
+                try {
+                  $response = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/tunnels" -TimeoutSec 5
+                  if ($response.tunnels -and $response.tunnels.Count -gt 0) {
+                    $newUrl = $response.tunnels[0].public_url -replace "tcp://", ""
+                    Write-Host "[$($now.ToString('HH:mm:ss'))] 🔗 新连接地址: $newUrl"
+                  }
+                } catch {
+                  Write-Host "[$($now.ToString('HH:mm:ss'))] ⚠️ 无法获取新隧道地址"
+                }
+              }
+              
+              # 健康检查（每30秒）
+              if (($now - $lastHealthCheck).TotalSeconds -ge $healthCheckInterval) {
+                $lastHealthCheck = $now
+                
+                try {
+                  $null = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/tunnels" -TimeoutSec 5
+                } catch {
+                  Write-Host "[$($now.ToString('HH:mm:ss'))] ⚠️ ngrok API 无响应"
+                }
+              }
+              
+              # 心跳输出（每60秒）
+              if (($now - $lastHeartbeat).TotalSeconds -ge $heartbeatInterval) {
+                $lastHeartbeat = $now
+                $runtimeStr = "{0:D2}:{1:D2}:{2:D2}" -f [int]$runtime.TotalHours, $runtime.Minutes, $runtime.Seconds
+                
+                # 获取系统资源使用情况
+                $cpuUsage = (Get-Counter '\Processor(_Total)\% Processor Time' -ErrorAction SilentlyContinue).CounterSamples.CookedValue
+                $memInfo = Get-CimInstance -ClassName Win32_OperatingSystem
+                $memUsage = [math]::Round((($memInfo.TotalVisibleMemorySize - $memInfo.FreePhysicalMemory) / $memInfo.TotalVisibleMemorySize) * 100, 1)
+                
+                Write-Host "[$($now.ToString('HH:mm:ss'))] ✅ 运行中 | 时长: $runtimeStr | CPU: $([math]::Round($cpuUsage, 1))% | 内存: $memUsage%"
+              }
+            }
+            
+          } catch {
+            Write-Host "❌ ngrok 运行出错: $_"
+            throw $_
+          }
+
+      # ==================== 步骤9：清理（始终执行） ====================
+      - name: Cleanup Resources
+        if: always()
+        run: |
+          Write-Host ""
+          Write-Host "========== 开始清理资源 =========="
+          Write-Host ""
+          
+          $errors = @()
+          
+          # 1. 删除marker文件（通知其他进程退出）
+          Write-Host "[1/7] 删除marker文件..."
+          try {
+            if ($env:MARKER_PATH -and (Test-Path $env:MARKER_PATH)) {
+              Remove-Item -Path $env:MARKER_PATH -Force
+              Write-Host "  ✓ marker文件已删除"
+            } else {
+              Write-Host "  - marker文件不存在，跳过"
+            }
+          } catch {
+            $errors += "marker文件删除失败: $_"
+            Write-Host "  ⚠️ 删除失败: $_"
+          }
+          
+          Start-Sleep -Seconds 2
+          
+          # 2. 停止ngrok进程
+          Write-Host "[2/7] 停止ngrok进程..."
+          try {
+            $ngrokProcesses = Get-Process -Name "ngrok" -ErrorAction SilentlyContinue
+            if ($ngrokProcesses) {
+              foreach ($proc in $ngrokProcesses) {
+                Write-Host "  正在终止 PID: $($proc.Id)..."
+                Stop-Process -Id $proc.Id -Force -ErrorAction Stop
+              }
+              Start-Sleep -Seconds 2
+              Write-Host "  ✓ ngrok进程已终止"
+            } else {
+              Write-Host "  - 没有运行中的ngrok进程"
+            }
+          } catch {
+            $errors += "ngrok进程终止失败: $_"
+            Write-Host "  ⚠️ 终止失败: $_"
+          }
+          
+          # 3. 注销RDP用户会话
+          Write-Host "[3/7] 注销RDP用户会话..."
+          try {
+            $sessions = query user 2>$null
+            if ($sessions) {
+              $rdpSessions = $sessions | Where-Object { $_ -match "RDP" }
+              if ($rdpSessions) {
+                foreach ($session in $rdpSessions) {
+                  $parts = $session -split '\s+' | Where-Object { $_ }
+                  foreach ($part in $parts) {
+                    if ($part -match '^\d+$') {
+                      Write-Host "  正在注销会话 ID: $part..."
+                      logoff $part /server:localhost 2>$null
+                      break
+                    }
+                  }
+                }
+                Start-Sleep -Seconds 3
+                Write-Host "  ✓ RDP会话已注销"
+              } else {
+                Write-Host "  - 没有活动的RDP会话"
+              }
+            } else {
+              Write-Host "  - 无法查询用户会话"
+            }
+          } catch {
+            $errors += "会话注销失败: $_"
+            Write-Host "  ⚠️ 注销失败: $_"
+          }
+          
+          # 4. 删除RDP用户
+          Write-Host "[4/7] 删除RDP用户..."
+          try {
+            $user = Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue
+            if ($user) {
+              Remove-LocalUser -Name "RDP" -ErrorAction Stop
+              Write-Host "  ✓ RDP用户已删除"
+            } else {
+              Write-Host "  - RDP用户不存在"
+            }
+          } catch {
+            $errors += "用户删除失败: $_"
+            Write-Host "  ⚠️ 删除失败: $_"
+          }
+          
+          # 5. 停止RDP服务
+          Write-Host "[5/7] 停止RDP服务..."
+          try {
+            $service = Get-Service -Name "TermService" -ErrorAction SilentlyContinue
+            if ($service -and $service.Status -eq "Running") {
+              Stop-Service -Name "TermService" -Force -ErrorAction Stop
+              Start-Sleep -Seconds 2
+              Write-Host "  ✓ TermService已停止"
+            } else {
+              Write-Host "  - TermService未运行"
+            }
+          } catch {
+            $errors += "服务停止失败: $_"
+            Write-Host "  ⚠️ 停止失败: $_"
+          }
+          
+          # 6. 删除防火墙规则
+          Write-Host "[6/7] 删除防火墙规则..."
+          try {
+            $rule = Get-NetFirewallRule -DisplayName "Allow RDP" -ErrorAction SilentlyContinue
+            if ($rule) {
+              Remove-NetFirewallRule -DisplayName "Allow RDP" -ErrorAction Stop
+              Write-Host "  ✓ 防火墙规则已删除"
+            } else {
+              Write-Host "  - 防火墙规则不存在"
+            }
+          } catch {
+            $errors += "防火墙规则删除失败: $_"
+            Write-Host "  ⚠️ 删除失败: $_"
+          }
+          
+          # 7. 清理临时文件
+          Write-Host "[7/7] 清理临时文件..."
+          try {
+            $tempFiles = @(
+              "$env:TEMP\ngrok.zip",
+              "$env:TEMP\ngrok_folder",
+              "$env:TEMP\ngrok_stdout.log",
+              "$env:TEMP\ngrok_stderr.log",
+              "$env:TEMP\rdp_session_active.marker"
+            )
+            
+            foreach ($file in $tempFiles) {
+              if (Test-Path $file) {
+                Remove-Item -Path $file -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+            Write-Host "  ✓ 临时文件已清理"
+          } catch {
+            $errors += "临时文件清理失败: $_"
+            Write-Host "  ⚠️ 清理失败: $_"
+          }
+          
+          # 输出清理结果
+          Write-Host ""
+          Write-Host "========== 清理完成 =========="
+          
+          if ($errors.Count -gt 0) {
+            Write-Host ""
+            Write-Host "⚠️ 清理过程中有 $($errors.Count) 个警告:"
+            foreach ($err in $errors) {
+              Write-Host "  - $err"
+            }
+          } else {
+            Write-Host "✅ 所有资源已成功清理"
+          }
+          
+          Write-Host ""
           Write-Host "================================================================"
-          Write-Host "本地电脑如遇安全警告，管理员运行:"
-          Write-Host 'reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\CredSSP\Parameters" /v AllowEncryptionOracle /t REG_DWORD /d 2 /f'
-          Write-Host "================================================================"
-          & $ngrok tcp 127.0.0.1:3389 --log=stdout
+          Write-Host "  会话结束时间: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+          Write-Host "================================================================"            
